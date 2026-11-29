@@ -58,7 +58,18 @@ final class ArticleTopicsBackfill {
 			if (strtolower((string)($this->config['mode'] ?? 'hybrid')) !== 'keywords' && ($this->config['api_url'] ?? '') === '') { throw new RuntimeException('Provider URL is not configured.'); }
 			$classifier = new ArticleTopicsClassifier($this->config);
 			$tags = new ArticleTopicsAtomicTagDAO();
-			if (!$job['dry_run']) { $tags->ensureOwnershipSchema(); }
+			$feedbackStore = null;
+			if (!$job['dry_run']) {
+				$tags->ensureOwnershipSchema();
+				if (($this->config['learning_capture_enabled'] ?? true) && class_exists('ArticleTopicsFeedbackStore')) {
+					try {
+						$feedbackStore = new ArticleTopicsFeedbackStore();
+						$feedbackStore->ensureSchema();
+					} catch (Throwable) {
+						$feedbackStore = null;
+					}
+				}
+			}
 			$worker = new ArticleTopicsWorker($this->usernameFromDir(), $this->config, $seconds);
 			$dao = FreshRSS_Factory::createEntryDao();
 			$visited = 0;
@@ -94,6 +105,14 @@ final class ArticleTopicsBackfill {
 					$result = $classifier->classify($classifier->inputs($entry), $taxonomy, $deadline);
 					if (!$job['dry_run']) {
 						$worker->applyLabels((int)$id, $result['names'], $prefix);
+						if ($feedbackStore !== null) {
+							try {
+								$feedId = method_exists($entry, 'feedId') ? (int)$entry->feedId() : 0;
+								$feedbackStore->recordDecision((int)$id, $feedId, (string)$result['method'], (array)$result['names'], (array)($result['matched'] ?? []), (array)($result['confidence'] ?? []));
+							} catch (Throwable) {
+								// Recording learning metadata must never fail a backfill item.
+							}
+						}
 						$state = ArticleTopicsStore::readState($this->dir);
 						unset($state['failures'][$id]);
 						$state['fingerprints'][$id] = $classifier->cacheKey($classifier->inputs($entry), $taxonomy);

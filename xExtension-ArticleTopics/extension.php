@@ -4,6 +4,11 @@ declare(strict_types=1);
 require_once __DIR__ . '/lib/ArticleTopicsStore.php';
 require_once __DIR__ . '/lib/ArticleTopicsClassifier.php';
 require_once __DIR__ . '/lib/ArticleTopicsLlmClient.php';
+require_once __DIR__ . '/lib/ArticleTopicsFeedbackStore.php';
+require_once __DIR__ . '/lib/ArticleTopicsFeedbackReconciler.php';
+require_once __DIR__ . '/lib/ArticleTopicsLocalModel.php';
+require_once __DIR__ . '/lib/ArticleTopicsFewShotRetriever.php';
+require_once __DIR__ . '/lib/ArticleTopicsAdvisor.php';
 require_once __DIR__ . '/lib/ArticleTopicsAdmin.php';
 require_once __DIR__ . '/lib/ArticleTopicsAccess.php';
 // Backfill is developed independently; admin actions are unavailable until its contract lands.
@@ -18,6 +23,8 @@ final class ArticleTopicsExtension extends Minz_Extension {
 	public ?array $previewResult = null;
 	public array $activeProfileTopics = [];
 	public string $profileError = '';
+	public array $learningSummary = [];
+	public ?array $advisorSuggestions = null;
 
 	public function init(): void {
 		if (!ArticleTopicsAccess::allows(Minz_User::name())) {
@@ -35,6 +42,10 @@ final class ArticleTopicsExtension extends Minz_Extension {
 			'max_attempts' => 5, 'retry_base_seconds' => 60, 'retention_enabled' => true, 'retention_days' => '',
 			'response_format' => 'json_object', 'reasoning_effort' => '', 'think' => true,
 			'worker_limit' => 50, 'worker_seconds' => 20,
+			'learning_capture_enabled' => true, 'learning_debounce_seconds' => 300,
+			'learning_few_shot_enabled' => true, 'learning_few_shot_max' => 4,
+			'learning_local_model_enabled' => false, 'learning_local_min_confidence' => 0.72,
+			'learning_local_min_margin' => 0.25,
 		] as $key => $value) {
 			if ($this->getUserConfigurationValue($key) === null) { $this->setUserConfigurationValue($key, $value); }
 		}
@@ -64,7 +75,7 @@ final class ArticleTopicsExtension extends Minz_Extension {
 	/** Public, secret-safe configuration seam for the admin view and unit tests. */
 	public function getConfigurationForAdmin(): array {
 		$raw = [];
-		foreach (['enabled','api_url','model','label_prefix','content_limit','taxonomy_json','mode','max_topics','confidence_threshold','max_attempts','retry_base_seconds','retention_enabled','retention_days','response_format','reasoning_effort','think','worker_limit','worker_seconds','api_key'] as $key) { $raw[$key] = $this->getUserConfigurationValue($key); }
+		foreach (['enabled','api_url','model','label_prefix','content_limit','taxonomy_json','mode','max_topics','confidence_threshold','max_attempts','retry_base_seconds','retention_enabled','retention_days','response_format','reasoning_effort','think','worker_limit','worker_seconds','learning_capture_enabled','learning_debounce_seconds','learning_few_shot_enabled','learning_few_shot_max','learning_local_model_enabled','learning_local_min_confidence','learning_local_min_margin','api_key'] as $key) { $raw[$key] = $this->getUserConfigurationValue($key); }
 		return self::configurationForAdmin($raw);
 	}
 
@@ -112,6 +123,7 @@ final class ArticleTopicsExtension extends Minz_Extension {
 		}
 		$this->adminData = $this->getConfigurationForAdmin();
 		$this->adminData['diagnostics'] = ArticleTopicsAdmin::diagnostics($this->getExtensionUserPath());
+		$this->learningSummary = ArticleTopicsAdmin::learningSummary($this->getExtensionUserPath(), $this->adminData);
 		try {
 			$profile = ArticleTopicsClassifier::loadProfile();
 			if ($profile !== null) {
@@ -132,6 +144,43 @@ final class ArticleTopicsExtension extends Minz_Extension {
 				return;
 			}
 			if ($action === 'health_check') { $this->notice = ArticleTopicsAdmin::healthCheck($this->getRuntimeConfiguration()); return; }
+			if ($action === 'analyze_corrections') {
+				$this->advisorSuggestions = ArticleTopicsAdmin::analyzeCorrections($this->getRuntimeConfiguration());
+				if ($this->advisorSuggestions === []) { $this->notice = 'No taxonomy changes suggested from recent corrections.'; }
+				return;
+			}
+			if ($action === 'apply_suggestions') {
+				$rawSelected = $_POST['selected_suggestions'] ?? [];
+				$selected = [];
+				foreach (is_array($rawSelected) ? $rawSelected : [] as $encoded) {
+					if (!is_string($encoded)) { continue; }
+					$decoded = json_decode($encoded, true);
+					if (is_array($decoded)) { $selected[] = $decoded; }
+				}
+				$taxonomy = ArticleTopicsStore::validateTaxonomy((string)$this->getUserConfigurationValue('taxonomy_json', ''));
+				$updated = ArticleTopicsAdvisor::applySuggestions($taxonomy, $selected);
+				$taxonomyJson = json_encode($updated, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+				$extensionPath = $this->getExtensionUserPath();
+				ArticleTopicsStore::ensureDir($extensionPath);
+				$lock = fopen($extensionPath . '/worker.lock', 'c');
+				if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) { throw new RuntimeException('A worker or backfill is active; retry applying suggestions after it finishes.'); }
+				try { $this->setUserConfigurationValue('taxonomy_json', $taxonomyJson); }
+				finally { flock($lock, LOCK_UN); fclose($lock); }
+				$this->adminData['taxonomy_json'] = $taxonomyJson;
+				$this->notice = sprintf('Applied %d suggestion(s) to taxonomy.', count($selected));
+				return;
+			}
+			if ($action === 'reset_learning') {
+				$extensionPath = $this->getExtensionUserPath();
+				ArticleTopicsStore::ensureDir($extensionPath);
+				$lock = fopen($extensionPath . '/worker.lock', 'c');
+				if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) { throw new RuntimeException('A worker or backfill is active; retry resetting learned data after it finishes.'); }
+				try { ArticleTopicsAdmin::resetLearning($extensionPath); }
+				finally { flock($lock, LOCK_UN); fclose($lock); }
+				$this->learningSummary = ArticleTopicsAdmin::learningSummary($extensionPath, $this->adminData);
+				$this->notice = 'Cleared learned feedback and local model.';
+				return;
+			}
 			if ($action === 'preview') {
 				$this->previewResult = ArticleTopicsAdmin::preview($this->getRuntimeConfiguration(), Minz_Request::paramString('preview_title', plaintext: true), Minz_Request::paramString('preview_body', plaintext: true));
 				return;
@@ -170,6 +219,14 @@ final class ArticleTopicsExtension extends Minz_Extension {
 		if (!in_array($effort, ['','none','low','medium','high'], true)) { throw new InvalidArgumentException('Reasoning effort is invalid.'); }
 		$days = trim(Minz_Request::paramString('retention_days', plaintext: true));
 		if ($days !== '' && (!ctype_digit($days) || (int)$days < 1 || (int)$days > 36500)) { throw new InvalidArgumentException('Retention days must be blank or between 1 and 36500.'); }
+		$debounceRaw = trim(Minz_Request::paramString('learning_debounce_seconds', plaintext: true));
+		$learningDebounce = $debounceRaw !== '' && ctype_digit($debounceRaw) ? (int)$debounceRaw : 300;
+		$fewShotRaw = trim(Minz_Request::paramString('learning_few_shot_max', plaintext: true));
+		$learningFewShotMax = $fewShotRaw !== '' && ctype_digit($fewShotRaw) ? (int)$fewShotRaw : 4;
+		$minConfidenceRaw = trim(Minz_Request::paramString('learning_local_min_confidence', plaintext: true));
+		$learningMinConfidence = is_numeric($minConfidenceRaw) ? (float)$minConfidenceRaw : 0.72;
+		$minMarginRaw = trim(Minz_Request::paramString('learning_local_min_margin', plaintext: true));
+		$learningMinMargin = is_numeric($minMarginRaw) ? (float)$minMarginRaw : 0.25;
 		$wasEnabled = $this->getUserConfigurationBool('enabled') ?? false;
 		$values = [
 			'enabled'=>$enabled, 'api_url'=>$url, 'model'=>$model, 'label_prefix'=>$prefix,
@@ -184,6 +241,13 @@ final class ArticleTopicsExtension extends Minz_Extension {
 			'think'=>!Minz_Request::paramBoolean('think'),
 			'worker_limit'=>max(1,min(500,Minz_Request::paramInt('worker_limit') ?: 50)),
 			'worker_seconds'=>max(1,min(300,Minz_Request::paramInt('worker_seconds') ?: 20)),
+			'learning_capture_enabled'=>Minz_Request::paramBoolean('learning_capture_enabled'),
+			'learning_debounce_seconds'=>max(0,min(86400,$learningDebounce)),
+			'learning_few_shot_enabled'=>Minz_Request::paramBoolean('learning_few_shot_enabled'),
+			'learning_few_shot_max'=>max(0,min(8,$learningFewShotMax)),
+			'learning_local_model_enabled'=>Minz_Request::paramBoolean('learning_local_model_enabled'),
+			'learning_local_min_confidence'=>max(0.5,min(0.99,$learningMinConfidence)),
+			'learning_local_min_margin'=>max(0.05,min(0.95,$learningMinMargin)),
 		];
 		$extensionPath = $this->getExtensionUserPath();
 		ArticleTopicsStore::ensureDir($extensionPath);

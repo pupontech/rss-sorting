@@ -4,6 +4,9 @@ declare(strict_types=1);
 require_once __DIR__ . '/ArticleTopicsClassifier.php';
 require_once __DIR__ . '/ArticleTopicsLlmClient.php';
 require_once __DIR__ . '/ArticleTopicsRetention.php';
+require_once __DIR__ . '/ArticleTopicsFeedbackStore.php';
+require_once __DIR__ . '/ArticleTopicsFeedbackReconciler.php';
+require_once __DIR__ . '/ArticleTopicsLocalModel.php';
 
 final class ArticleTopicsAtomicTagDAO extends FreshRSS_TagDAO {
 	public function ensureOwnershipSchema(): void {
@@ -23,7 +26,7 @@ final class ArticleTopicsAtomicTagDAO extends FreshRSS_TagDAO {
 		if ($current === false) {
 			$insert = $this->pdo->prepare('INSERT INTO `_at_meta` (id, schema_version) VALUES (1, 1)');
 			if ($insert === false || !$insert->execute()) { throw new RuntimeException('Could not initialize ArticleTopics ownership schema version.'); }
-		} elseif ((int)$current !== 1) {
+		} elseif (!in_array((int)$current, [1, 2], true)) {
 			throw new RuntimeException('Unsupported ArticleTopics ownership schema version: ' . (int)$current);
 		}
 		if ($this->pdo->exec('CREATE TABLE IF NOT EXISTS `_at_override` (id_entry BIGINT NOT NULL PRIMARY KEY, FOREIGN KEY (id_entry) REFERENCES `_entry`(id) ON DELETE CASCADE)' . $engine) === false) {
@@ -105,6 +108,11 @@ final class ArticleTopicsWorker {
 			$tagDao = new ArticleTopicsAtomicTagDAO();
 			$tagDao->ensureOwnershipSchema();
 			$this->schemaEnsured = true;
+			$feedbackStore = null;
+			if ($this->config['learning_capture_enabled'] ?? true) {
+				$feedbackStore = new ArticleTopicsFeedbackStore();
+				$feedbackStore->ensureSchema();
+			}
 			$protectExisting = $this->config['protect_existing_labels'] ?? false;
 			if (!$protectExisting) {
 				try {
@@ -177,7 +185,7 @@ final class ArticleTopicsWorker {
 					$inputs = $this->classifier->inputs($entry);
 					$key = $this->classifier->cacheKey($inputs, $taxonomy);
 					$result = $state['cache'][$key] ?? null;
-					$validCache = is_array($result) && is_array($result['names'] ?? null) && array_is_list($result['names']) && in_array($result['method'] ?? null, ['keywords', 'hybrid', 'llm'], true);
+					$validCache = is_array($result) && is_array($result['names'] ?? null) && array_is_list($result['names']) && in_array($result['method'] ?? null, ['keywords', 'local_model', 'hybrid', 'llm'], true);
 					if ($validCache) { foreach ($result['names'] as $cachedName) { if (!is_string($cachedName) || !in_array($cachedName, $allowedNames, true)) { $validCache = false; break; } } }
 					if (!$validCache) {
 						$result = $this->classifier->classify($inputs, $taxonomy, max(0.001, $this->deadline - microtime(true)));
@@ -185,6 +193,10 @@ final class ArticleTopicsWorker {
 						if (count($state['cache']) > 1000) { array_shift($state['cache']); }
 					}
 					$this->apply($id, (array)$result['names'], $prefix);
+					if ($feedbackStore !== null) {
+						$feedId = method_exists($entry, 'feedId') ? (int)$entry->feedId() : 0;
+						$feedbackStore->recordDecision($id, $feedId, (string)$result['method'], (array)$result['names'], (array)($result['matched'] ?? []), (array)($result['confidence'] ?? []));
+					}
 					$method = (string)$result['method'];
 					$state['metrics']['methods'][$method] = (int)($state['metrics']['methods'][$method] ?? 0) + 1;
 					$state['metrics']['llm_calls'] = (int)($state['metrics']['llm_calls'] ?? 0) + ($validCache ? 0 : (int)($result['llm_calls'] ?? 0));
@@ -211,6 +223,22 @@ final class ArticleTopicsWorker {
 				ArticleTopicsStore::writeState($this->dir, $state);
 				if ($failure !== null && function_exists('invalidateHttpCache')) { invalidateHttpCache(); }
 				$processed++;
+			}
+			if ($feedbackStore !== null && $this->deadline - microtime(true) > 0.25) {
+				try {
+					$reconciled = (new ArticleTopicsFeedbackReconciler($feedbackStore, $this->config))
+						->reconcile($allowedNames, $prefix, min($this->deadline, microtime(true) + 2.0), 200);
+					if ($reconciled['explicit'] > 0 || $reconciled['implicit'] > 0
+						|| (($this->config['learning_local_model_enabled'] ?? false) && ArticleTopicsLocalModel::load($this->dir) === null)) {
+						$enabledTopicNames = array_values(array_column($taxonomy, 'name'));
+						$feedbackRows = $feedbackStore->listFeedback(null, 2000);
+						$model = ArticleTopicsLocalModel::train($feedbackRows, $enabledTopicNames);
+						ArticleTopicsLocalModel::save($this->dir, $model);
+					}
+					$feedbackStore->pruneDecisions();
+				} catch (Throwable $e) {
+					fwrite(STDERR, "ArticleTopics learning step failed; classification unaffected.\n");
+				}
 			}
 			fwrite(STDOUT, "ArticleTopics processed {$processed} article(s).\n");
 			return 0;

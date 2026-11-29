@@ -33,6 +33,10 @@ Articles stay in their original feeds, read/starred states are never changed, an
 
 - **Older articles**: Enabling only classifies new arrivals. Queue a backfill (with optional **Dry run**) in the settings panel or via `cli/backfill.php --user=alice --scope=unread --dry-run`.
 - **Per-user keyword profile**: Put `keyword-profile.json` in `data/users/<user>/extensions/ArticleTopics/` to override the UI rules with a richer profile and optional per-feed defaults. See `profiles/one-topic.json` for a 10-topic starter.
-- **Manual overrides**: Removing an automatic `Topic:` label keeps that article from being re-labeled automatically.
+- **Manual overrides & adaptive learning**: Removing or changing an automatic `Topic:` label keeps that article from being re-labeled automatically and passively records the correction after a 5-minute debounce on the next `classify.php` run:
+  - **Dynamic few-shot AI** (on by default) injects up to 4 similar past corrections into escalated AI prompts.
+  - **Learning & rule health** (in the settings panel) highlights noisy keywords, suggested feed priors, candidate keywords, and an on-demand **Analyze corrections with AI** checklist you can review and apply.
+  - **Local middle tier** (off by default under **Advanced settings → Adaptive learning**) trains a pure-PHP Complement Naive Bayes model from your feedback to resolve clear Hybrid articles locally with 0 AI calls once it reaches readiness (30+ weighted examples across ≥2 topics).
+  - Use **Reset learned data** anytime to clear feedback and `learned-model.json` without touching your labels or taxonomy.
 - **Retention**: Extension-owned labels expire based on FreshRSS `archiving.keep_period` (3 months if unset) or your custom retention setting under **Advanced settings**, so `keep_labels` doesn't grow your database forever. Manual labels are never removed.
 - **Privacy**: In Hybrid/AI Only mode, only topic names/descriptions and bounded article text (title, cleaned body, feed tags) are sent to your configured endpoint. Article URLs are never fetched, and API keys are never shown back in the UI.

@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/ArticleTopicsLocalModel.php';
+require_once __DIR__ . '/ArticleTopicsFewShotRetriever.php';
+
 /** Per-article topic classifier. Inputs and outputs are stable worker-facing contracts. */
 final class ArticleTopicsClassifier {
 	private const PROMPT_REVISION = 'article-topics-v2';
@@ -8,9 +11,13 @@ final class ArticleTopicsClassifier {
 	private ArticleTopicsLlmClient $llm;
 	private array $config;
 	private ?array $profile;
+	private ?array $localModel;
+	private ?array $feedbackRows;
 
-	public function __construct(array $config) {
+	public function __construct(array $config, ?array $localModel = null, ?array $feedbackRows = null) {
 		$this->config = $config;
+		$this->localModel = $localModel;
+		$this->feedbackRows = $feedbackRows;
 		$this->llm = new ArticleTopicsLlmClient($config);
 		$this->profile = self::loadProfile();
 		if ($this->profile !== null) {
@@ -21,6 +28,27 @@ final class ArticleTopicsClassifier {
 	}
 	public function llmCalls(): int { return $this->llm->requestCount; }
 	public function hasProfile(): bool { return $this->profile !== null; }
+
+	/** Load the current user's trained model, tolerating missing users or unreadable files. */
+	private function loadUserLocalModel(): ?array {
+		if (!defined('USERS_PATH') || !class_exists('Minz_User')) { return null; }
+		try {
+			$username = Minz_User::name();
+			if ($username === null) { return null; }
+			return ArticleTopicsLocalModel::load(USERS_PATH . '/' . $username . '/extensions/ArticleTopics');
+		} catch (Throwable) {
+			return null;
+		}
+	}
+
+	/** Read explicit corrections for few-shot retrieval; an uninstalled schema simply yields none. */
+	private function loadExplicitFeedbackRows(): array {
+		try {
+			return (new ArticleTopicsFeedbackStore())->listFeedback(['reclassified', 'removed', 'added'], 500);
+		} catch (Throwable) {
+			return [];
+		}
+	}
 
 	/** @return list<string> */
 	public function allowedNames(array $taxonomy): array {
@@ -95,8 +123,8 @@ final class ArticleTopicsClassifier {
 		$tags = array_values(array_filter(array_map(fn($tag): string => $this->plainText((string)$tag), $tags), static fn(string $tag): bool => $tag !== ''));
 		$tags = array_slice($tags, 0, 100);
 		$inputs = ['title' => $this->slice($title, $titleLimit), 'body' => $this->slice($body, $bodyLimit), 'tags' => $this->sliceList($tags, $tagLimit)];
-		if ($this->profile !== null) {
-			$inputs['feed_id'] = $entry->feedId();
+		if (($this->profile !== null || !empty($this->config['learning_local_model_enabled']) || !empty($this->config['learning_few_shot_enabled'])) && method_exists($entry, 'feedId')) {
+			$inputs['feed_id'] = (int)$entry->feedId();
 		}
 		return $inputs;
 	}
@@ -173,8 +201,31 @@ final class ArticleTopicsClassifier {
 			}
 			return $this->result($names, 'keywords', $confidence, $matched, 0);
 		}
+		$learningInputs = $feedId > 0 ? ($inputs + ['feed_id' => $feedId]) : $inputs;
+		// Tier 2: an on-device model resolves clear cases before spending an LLM call.
+		if ($mode === 'hybrid' && $needsLlm && !$keywordConflict && !empty($this->config['learning_local_model_enabled'])) {
+			$model = $this->localModel ?? $this->loadUserLocalModel();
+			if ($model !== null) {
+				$minConf = (float)($this->config['learning_local_min_confidence'] ?? 0.72);
+				$minMargin = (float)($this->config['learning_local_min_margin'] ?? 0.25);
+				$prediction = ArticleTopicsLocalModel::predict($model, $learningInputs, array_column($topics, 'name'), $minConf, $minMargin);
+				if ($prediction['resolved'] && is_string($prediction['topic'])) {
+					return $this->result([$prediction['topic']], 'local_model', [$prediction['topic'] => $prediction['confidence']], $matched, 0);
+				}
+			}
+		}
+		// Tier 3: attach retrieved corrections as system-prompt guidance only.
+		$fewShot = [];
+		if (!empty($this->config['learning_few_shot_enabled'])) {
+			$maxExamples = max(0, min(8, (int)($this->config['learning_few_shot_max'] ?? 4)));
+			if ($maxExamples > 0) {
+				$rows = $this->feedbackRows ?? $this->loadExplicitFeedbackRows();
+				$candidateTopics = array_keys($keywordNames);
+				$fewShot = ArticleTopicsFewShotRetriever::select($learningInputs, $rows, $candidateTopics, $maxExamples);
+			}
+		}
 		$beforeCalls = $this->llmCalls();
-		$response = $this->llm->classify($inputs, $this->profile['topics'] ?? $taxonomy, $deadline);
+		$response = $this->llm->classify($inputs, $this->profile['topics'] ?? $taxonomy, $deadline, $fewShot);
 		$llmCalls = $this->llmCalls() - $beforeCalls;
 		$allowed = array_fill_keys(array_column($topics, 'name'), true);
 		$llmByName = [];

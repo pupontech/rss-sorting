@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/ArticleTopicsClassifier.php';
 require_once __DIR__ . '/ArticleTopicsLlmClient.php';
+require_once __DIR__ . '/ArticleTopicsFeedbackStore.php';
+require_once __DIR__ . '/ArticleTopicsAdvisor.php';
+require_once __DIR__ . '/ArticleTopicsLocalModel.php';
 
 /** Bounded, read-only preview and explicitly requested provider/backfill admin actions. */
 final class ArticleTopicsAdmin {
@@ -39,7 +42,7 @@ final class ArticleTopicsAdmin {
 		if (!is_array($state)) { $state = []; }
 		$failures = is_array($state['failures'] ?? null) ? $state['failures'] : [];
 		$cache = is_array($state['cache'] ?? null) ? $state['cache'] : [];
-		$methods = ['keywords'=>0,'hybrid'=>0,'llm'=>0];
+		$methods = ['keywords'=>0,'hybrid'=>0,'llm'=>0,'local_model'=>0];
 		foreach ($cache as $result) { if (is_array($result) && isset($methods[$result['method'] ?? ''])) { $methods[$result['method']]++; } }
 		if (is_array($state['metrics']['methods'] ?? null)) { foreach (array_keys($methods) as $method) { $methods[$method] = (int)($state['metrics']['methods'][$method] ?? 0); } }
 		$totalMethods = array_sum($methods);
@@ -50,6 +53,98 @@ final class ArticleTopicsAdmin {
 		}
 		return ['counts'=>['pending'=>count($state['pending'] ?? []),'processed'=>count($state['processed_ids'] ?? []),'failed'=>count($failures)],'methods'=>$methods,'llm_share'=>$totalMethods === 0 ? 0.0 : round(($methods['hybrid'] + $methods['llm']) * 100 / $totalMethods, 1),'recent_failures'=>$recent,
 			'trial_started_at' => (int)($state['trial_started_at'] ?? 0), 'trial_articles' => count($state['trial_articles'] ?? [])];
+	}
+
+	/** @return array{counts:array<string,int>,health:array<string,mixed>,model:array{exists:bool,ready:bool,total_weight:float,ready_topics:list<string>,trained_at:int},holdout:?array<string,mixed>} */
+	public static function learningSummary(string $extensionUserPath, array $config): array {
+		$counts = ['explicit' => 0, 'reclassified' => 0, 'removed' => 0, 'added' => 0, 'confirmed_implicit' => 0, 'decisions' => 0];
+		$decisions = [];
+		$feedbackRows = [];
+		try {
+			$store = new ArticleTopicsFeedbackStore();
+			$counts = $store->counts();
+			$decisions = $store->listRecentDecisions(5000);
+			$feedbackRows = $store->listFeedback(null, 2000);
+		} catch (Throwable) {
+			// A fresh install may not have created the feedback tables yet.
+		}
+		$taxonomy = self::learningTaxonomy($config);
+		$health = ArticleTopicsAdvisor::ruleHealth($decisions, $feedbackRows, $taxonomy);
+		$model = ArticleTopicsLocalModel::load($extensionUserPath);
+		$status = ['exists' => $model !== null, 'ready' => false, 'total_weight' => 0.0, 'ready_topics' => [], 'trained_at' => 0];
+		$holdout = null;
+		if ($model !== null) {
+			$status['ready'] = !empty($model['ready']);
+			$status['total_weight'] = (float)($model['total_weight'] ?? 0.0);
+			$status['ready_topics'] = array_values(array_filter(
+				is_array($model['ready_topics'] ?? null) ? $model['ready_topics'] : [],
+				static fn(mixed $name): bool => is_string($name),
+			));
+			$status['trained_at'] = (int)($model['trained_at'] ?? 0);
+			if ($status['ready']) {
+				$enabledNames = [];
+				foreach ($taxonomy as $topic) {
+					if (!is_array($topic) || ($topic['enabled'] ?? true) === false || !is_string($topic['name'] ?? null)) { continue; }
+					$name = trim($topic['name']);
+					if ($name !== '') { $enabledNames[] = $name; }
+				}
+				$holdout = ArticleTopicsLocalModel::evaluateHoldout(
+					$feedbackRows,
+					$enabledNames,
+					(float)($config['learning_local_min_confidence'] ?? 0.72),
+					(float)($config['learning_local_min_margin'] ?? 0.25),
+				);
+			}
+		}
+		return ['counts' => $counts, 'health' => $health, 'model' => $status, 'holdout' => $holdout];
+	}
+
+	/** @return list<array{action:string,topic:string,phrase:string,weight:int|float,description:string,reason:string}> */
+	public static function analyzeCorrections(array $config): array {
+		try {
+			$rows = (new ArticleTopicsFeedbackStore())->listFeedback(['reclassified', 'removed', 'added'], 50);
+		} catch (Throwable) {
+			$rows = [];
+		}
+		if ($rows === []) { throw new RuntimeException('No user label corrections have been recorded yet.'); }
+		$taxonomy = self::learningTaxonomy($config);
+		$prompt = ArticleTopicsAdvisor::buildLlmPrompt($rows, $taxonomy, 25);
+		$payload = ['model' => (string)($config['model'] ?? ''), 'messages' => $prompt['messages']];
+		$format = strtolower((string)($config['response_format'] ?? 'json_object'));
+		if ($format === 'json_schema') { $payload['response_format'] = $prompt['response_format']; }
+		elseif ($format === 'json_object') { $payload['response_format'] = ['type' => 'json_object']; }
+		elseif ($format !== 'plain') { throw new InvalidArgumentException('response_format must be json_schema, json_object, or plain.'); }
+		if (isset($config['reasoning_effort']) && $config['reasoning_effort'] !== '') { $payload['reasoning_effort'] = $config['reasoning_effort']; }
+		if (array_key_exists('think', $config) && $config['think'] === false) { $payload['think'] = false; }
+		$response = self::http(self::endpoint((string)($config['api_url'] ?? '')), $payload, $config, 15.0, 262144);
+		if ($response['status'] < 200 || $response['status'] >= 300) { throw ArticleTopicsLlmClient::httpError($response['status'], $response['body']); }
+		$envelope = json_decode($response['body'], true);
+		$content = is_array($envelope) ? ($envelope['choices'][0]['message']['content'] ?? null) : null;
+		if (!is_string($content)) { throw new RuntimeException('The advisor returned a malformed response envelope.'); }
+		return ArticleTopicsAdvisor::parseLlmSuggestions($content, $taxonomy);
+	}
+
+	public static function resetLearning(string $extensionUserPath): void {
+		try { (new ArticleTopicsFeedbackStore())->resetAll(); } catch (Throwable) { /* Feedback tables may not exist yet. */ }
+		ArticleTopicsLocalModel::delete($extensionUserPath);
+	}
+
+	/**
+	 * Resolve the taxonomy the worker would use: an active profile first, then the saved fallback rules.
+	 * @return list<array<string,mixed>>
+	 */
+	private static function learningTaxonomy(array $config): array {
+		try {
+			$profile = ArticleTopicsClassifier::loadProfile();
+			if (is_array($profile) && is_array($profile['topics'] ?? null)) { return $profile['topics']; }
+		} catch (Throwable) {
+			// Fall through to the saved taxonomy.
+		}
+		try {
+			return ArticleTopicsStore::validateTaxonomy((string)($config['taxonomy_json'] ?? ''));
+		} catch (Throwable) {
+			return [];
+		}
 	}
 
 	public static function healthCheck(array $config): string {

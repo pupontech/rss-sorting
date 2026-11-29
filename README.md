@@ -91,14 +91,52 @@ php extensions/xExtension-ArticleTopics/cli/backfill.php --user=alice --scope=un
 
 ---
 
-## Customizing topics & reducing AI calls
+## Customizing topics, adaptive learning & reducing AI calls
 
 - **In the UI**: Expand **Topics** in the Article Topics settings panel to add/edit topics, weighted positive phrases (`phrase:2`), negative phrases, and thresholds.
 - **With a per-user profile file**: Place a `keyword-profile.json` file in `data/users/<user>/extensions/ArticleTopics/` (see [xExtension-ArticleTopics/profiles/one-topic.json](xExtension-ArticleTopics/profiles/one-topic.json) for a ready-to-use 10-topic starter). When a profile is active, title and feed-tag matches get 2× weight, and you can also map specific feeds to default topics.
+- **Adaptive learning & rule health**: Article Topics passively learns whenever you fix `Topic: ` labels in FreshRSS or any Google Reader client (like FeedMe). See [Adaptive learning & rule health](#adaptive-learning--rule-health) below for step-by-step usage.
 - **Tips to keep AI calls low in Hybrid mode**:
   - Give unmistakable topic-defining terms a weight of `2` (matching your threshold of `2`) so they resolve locally on the first hit.
   - Keep general supporting terms at weight `1` so two of them together (or one in the title) resolve locally.
   - In single-topic mode (`Max topics = 1`), clear winners and dominant headline matches stay local; only genuine ties or unmatched articles go to the AI.
+
+---
+
+## Adaptive learning & rule health
+
+Article Topics can gradually improve both **Hybrid** local resolution and **AI** fallback accuracy from your normal reading habits—without fine-tuning a model or running any extra services.
+
+### 1. Teach it by editing labels normally
+Whenever an article gets the wrong label (or misses one), just fix it in FreshRSS or your mobile reader (FeedMe, etc.):
+- **Reclassify**: Remove the wrong `Topic: A` label and add the right `Topic: B` label (strongest signal, weight `3.0`).
+- **Remove a false positive**: Remove `Topic: A` without adding another topic (weight `2.0`).
+- **Add a missed topic**: Add `Topic: B` to an uncategorized or under-tagged article (weight `2.0`).
+- **Implicit confirmations**: Read articles whose automatic labels you leave untouched for 7+ days are recorded as a light baseline (`0.5`, capped at 200 per topic) so rare corrections don't overfit.
+
+Edits are debounced for 5 minutes (configurable via **Feedback debounce**) before being recorded on the next `classify.php` cron run, so removing one label and adding another a few seconds later is captured as a single reclassification. Labels removed automatically by retention are never counted as user removals.
+
+### 2. Automatic few-shot AI improvement (enabled by default)
+When an article escalates to your AI provider in **Hybrid** or **AI Only** mode, Article Topics automatically selects up to 4 similar past corrections (matching content, tags, and feed) and includes them as preference examples in the system prompt. This takes effect immediately after your first correction and can be adjusted under **Advanced settings → Adaptive learning** (`Use past corrections as AI examples` / `Max AI examples`).
+
+### 3. Review Rule Health & apply AI suggestions
+Open **Configuration → Extensions → ArticleTopics (gear)** and expand **Learning & rule health**:
+- **Noisy keywords**: Lists phrases in your taxonomy that frequently trigger overrides (precision below 65% across ≥3 hits) so you can demote or remove them.
+- **Suggested feed priors**: Identifies feeds where ≥85% of articles belong to one topic (≥10 articles), which you can add to `feeds` / `focused_feeds` in `keyword-profile.json`.
+- **Candidate keywords**: Highlights recurring words, title bigrams, and RSS tags from articles you manually added or reclassified.
+- **Analyze corrections with AI**: Click this button to send up to 25 recent corrections to your configured AI provider and get a reviewable checklist of suggested `add_positive`, `add_negative`, and `update_description` edits. Check the ones you want and click **Apply selected suggestions** (nothing is ever changed without your approval).
+
+### 4. Turn on the local statistical middle tier (Hybrid mode)
+Once you have accumulated enough feedback (at least 30 weighted examples across ≥2 topics, with ≥5 per topic), **Learning & rule health** shows the pure-PHP Complement Naive Bayes model as **Ready** along with its leave-one-out holdout **coverage** and **accuracy** on your own corrections.
+
+To let it resolve clear articles locally before calling your AI provider:
+1. Open **Advanced settings → Adaptive learning**.
+2. Check **Enable local statistical model in Hybrid mode**.
+3. *(Optional)* Tune **Local model min confidence** (default `0.72`) and **Local model min margin** (default `0.25`)—higher values keep it more conservative.
+4. Click **Save settings**. Articles resolved by this tier appear under **Activity details** as `Local model` and count as 0 AI calls.
+
+### 5. Resetting learned data
+Click **Reset learned data** inside **Learning & rule health** at any time to clear stored decisions, feedback history, and `learned-model.json`. Your existing FreshRSS labels and saved taxonomy rules are never modified.
 
 ## Privacy, labels & retention
 

@@ -55,6 +55,18 @@ final class ArticleTopicsRetention extends FreshRSS_TagDAO {
 		}
 		if ($check === false) { return 0; }
 
+		// Retention expiry must never be misread as a user label removal, so mark
+		// any recorded decision as intentionally expired when the table exists.
+		$markDecision = null;
+		try {
+			$decisions = $this->pdo->query('SELECT 1 FROM `_at_decisions` LIMIT 0');
+			if ($decisions !== false) {
+				$markDecision = $this->pdo->prepare('UPDATE `_at_decisions` SET reconciled_at = -1 WHERE id_entry = :entry');
+			}
+		} catch (Throwable) {
+			$markDecision = null;
+		}
+
 		$select = $this->pdo->prepare('SELECT o.id_entry, o.id_tag FROM `_at_owned` o INNER JOIN `_entry` e ON e.id = o.id_entry WHERE e.`date` < :cutoff ORDER BY e.`date`, o.id_entry, o.id_tag LIMIT :batch');
 		if ($select === false || !$select->bindValue(':cutoff', $cutoff, PDO::PARAM_INT) || !$select->bindValue(':batch', $limit, PDO::PARAM_INT) || !$select->execute()) {
 			return 0;
@@ -75,6 +87,9 @@ final class ArticleTopicsRetention extends FreshRSS_TagDAO {
 				$params = [':entry' => $pair['id_entry'], ':tag' => $pair['id_tag']];
 				if (!$deleteOwned->execute($params) || !$deletePair->execute($params)) {
 					throw new RuntimeException('Could not expire owned label.');
+				}
+				if ($markDecision !== null && !$markDecision->execute([':entry' => $pair['id_entry']])) {
+					throw new RuntimeException('Could not mark the expired ArticleTopics decision.');
 				}
 				$count++;
 			}

@@ -399,27 +399,17 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 	}
 
 	private function ensureIndex(string $table, string $index, string $columns, string $type): void {
-		if ($type === 'sqlite') {
-			$stm = $this->pdo->prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = :name");
-			if ($stm === false || !$stm->execute([':name' => $index])) {
-				throw new RuntimeException('Could not inspect ArticleTopics feedback indexes.');
-			}
-			if ($stm->fetchColumn() !== false) {
-				return;
-			}
-			if ($this->pdo->exec('CREATE INDEX `' . $index . '` ON `' . $table . '` (' . $columns . ')') === false) {
+		if ($type === 'sqlite' || $type === 'pgsql') {
+			if ($this->pdo->exec('CREATE INDEX IF NOT EXISTS `' . $index . '` ON `' . $table . '` (' . $columns . ')') === false) {
 				throw new RuntimeException('Could not create ArticleTopics feedback index.');
 			}
 			return;
 		}
-		if ($type === 'pgsql') {
-			if ($this->pdo->exec('CREATE INDEX IF NOT EXISTS "' . $index . '" ON "' . $table . '" (' . $columns . ')') === false) {
-				throw new RuntimeException('Could not create ArticleTopics feedback index.');
-			}
-			return;
-		}
+		$prefix = $this->pdo->prefix();
+		$tableName = str_starts_with($table, '_') ? $prefix . substr($table, 1) : $table;
+		$indexName = str_starts_with($index, '_') ? $prefix . substr($index, 1) : $index;
 		$stm = $this->pdo->prepare('SELECT 1 FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = :table AND index_name = :name LIMIT 1');
-		if ($stm === false || !$stm->execute([':table' => $table, ':name' => $index])) {
+		if ($stm === false || !$stm->execute([':table' => $tableName, ':name' => $indexName])) {
 			throw new RuntimeException('Could not inspect ArticleTopics feedback indexes.');
 		}
 		if ($stm->fetchColumn() !== false) {

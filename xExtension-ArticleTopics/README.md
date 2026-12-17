@@ -1,4 +1,4 @@
-# Article Topics 0.2.2-rc.6
+# Article Topics 0.3.0-rc.1
 
 Automatically label individual FreshRSS articles by topic (`Topic: AI`, `Topic: Gaming`, `Topic: Security & Privacy`, etc.) using local weighted keywords first and an optional OpenAI-compatible AI provider when keywords aren't certain.
 

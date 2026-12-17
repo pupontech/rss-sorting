@@ -12,6 +12,73 @@ final class FeedbackTestEntry extends FreshRSS_Entry {
 	public function tags(): array { return $this->tagList; }
 }
 
+final class FeedbackTestPrefixSqlitePdo extends PDO {
+	public function __construct(string $path, private string $prefixValue) {
+		parent::__construct('sqlite:' . $path);
+		$this->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+	}
+
+	public function dbType(): string { return 'sqlite'; }
+
+	public function prefix(): string { return $this->prefixValue; }
+
+	private function autoPrefix(string $sql): string { return str_replace('`_', '`' . $this->prefixValue, $sql); }
+
+	public function exec(string $statement): int|false { return parent::exec($this->autoPrefix($statement)); }
+
+	public function prepare(string $query, array $options = []): PDOStatement|false { return parent::prepare($this->autoPrefix($query), $options); }
+
+	public function query(string $query, ?int $fetch_mode = null, ...$fetch_mode_args): PDOStatement|false {
+		$query = $this->autoPrefix($query);
+		return $fetch_mode === null ? parent::query($query) : parent::query($query, $fetch_mode, ...$fetch_mode_args);
+	}
+}
+
+final class FeedbackTestFakeStatement extends PDOStatement {
+	public array $executions = [];
+
+	public function __construct(public string $sql, private mixed $columnResult = false) {}
+
+	public function execute(?array $params = null): bool {
+		$this->executions[] = $params ?? [];
+		return true;
+	}
+
+	public function fetchColumn(int $column = 0): mixed { return $this->columnResult; }
+}
+
+final class FeedbackTestRecordingPdo extends PDO {
+	/** @var list<string> */ public array $executed = [];
+	/** @var list<string> */ public array $prepared = [];
+	/** @var list<string> */ public array $queried = [];
+	/** @var list<FeedbackTestFakeStatement> */ public array $statements = [];
+
+	public function __construct(private string $type, private string $prefixValue = '', private bool $indexExists = false) {
+		parent::__construct('sqlite::memory:');
+	}
+
+	public function dbType(): string { return $this->type; }
+
+	public function prefix(): string { return $this->prefixValue; }
+
+	public function exec(string $statement): int|false {
+		$this->executed[] = $statement;
+		return 0;
+	}
+
+	public function prepare(string $query, array $options = []): PDOStatement|false {
+		$this->prepared[] = $query;
+		$statement = new FeedbackTestFakeStatement($query, str_contains($query, 'information_schema.statistics') && $this->indexExists ? 1 : false);
+		$this->statements[] = $statement;
+		return $statement;
+	}
+
+	public function query(string $query, ?int $fetch_mode = null, ...$fetch_mode_args): PDOStatement|false {
+		$this->queried[] = $query;
+		return new FeedbackTestFakeStatement($query);
+	}
+}
+
 $pdo = FreshRSS_TagDAO::$testPdo;
 $pdo->exec('DROP TABLE IF EXISTS `_at_decisions`');
 $pdo->exec('DROP TABLE IF EXISTS `_at_feedback`');
@@ -206,3 +273,82 @@ assertSameValue([], $store->listFeedback(), 'reset clears feedback after pruning
 // Leave the shared test database compatible with the existing ownership schema checks.
 $pdo->exec('DELETE FROM `_at_override` WHERE id_entry BETWEEN 9001 AND 9020');
 $pdo->exec('UPDATE `_at_meta` SET schema_version = 1 WHERE id = 1');
+
+// Regression: repeated schema setup with Minz_Pdo-style autoPrefix resolves index names consistently.
+$withStorePdo = static function (PDO $connection, callable $callback): void {
+	$previous = FreshRSS_TagDAO::$testPdo;
+	FreshRSS_TagDAO::$testPdo = $connection;
+	try {
+		$callback(new ArticleTopicsFeedbackStore());
+	} finally {
+		FreshRSS_TagDAO::$testPdo = $previous;
+	}
+};
+$prefixCases = [
+	'' => ['at_feedback_feed', 'at_feedback_kind_updated'],
+	'freshrss_' => ['freshrss_at_feedback_feed', 'freshrss_at_feedback_kind_updated'],
+];
+foreach ($prefixCases as $testPrefix => $expectedIndexes) {
+	$sqlitePath = sys_get_temp_dir() . '/article-topics-feedback-index-' . getmypid() . '-' . ($testPrefix === '' ? 'empty' : 'prefixed') . '.sqlite';
+	if (is_file($sqlitePath)) {
+		unlink($sqlitePath);
+	}
+	$prefixedPdo = new FeedbackTestPrefixSqlitePdo($sqlitePath, $testPrefix);
+	$prefixedPdo->exec('CREATE TABLE `_entry` (id INTEGER PRIMARY KEY)');
+	$withStorePdo($prefixedPdo, static function (ArticleTopicsFeedbackStore $prefixedStore): void {
+		$prefixedStore->ensureSchema();
+		$prefixedStore->ensureSchema();
+	});
+	$indexRows = $prefixedPdo->query("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name")->fetchAll(PDO::FETCH_COLUMN);
+	assertSameValue($expectedIndexes, $indexRows, 'repeated ensureSchema creates the expected indexes for prefix "' . $testPrefix . '"');
+	$prefixedPdo = null;
+	unlink($sqlitePath);
+}
+
+// Regression: PostgreSQL uses backticked identifiers and CREATE INDEX IF NOT EXISTS so Minz_PdoPgsql can rewrite them.
+$pgPrefix = 'freshrss_';
+$pgsqlPdo = new FeedbackTestRecordingPdo('pgsql', $pgPrefix);
+$withStorePdo($pgsqlPdo, static function (ArticleTopicsFeedbackStore $pgsqlStore): void {
+	$pgsqlStore->ensureSchema();
+});
+$pgsqlIndexSql = array_values(array_filter($pgsqlPdo->executed, static fn(string $sql): bool => str_starts_with($sql, 'CREATE INDEX')));
+assertSameValue([
+	'CREATE INDEX IF NOT EXISTS `_at_feedback_kind_updated` ON `_at_feedback` (kind, updated_at)',
+	'CREATE INDEX IF NOT EXISTS `_at_feedback_feed` ON `_at_feedback` (id_feed)',
+], $pgsqlIndexSql, 'PostgreSQL index creation uses backticks and IF NOT EXISTS');
+assertSameValue([], array_values(array_filter($pgsqlPdo->prepared, static fn(string $sql): bool => str_contains($sql, 'information_schema') || str_contains($sql, 'sqlite_master'))), 'PostgreSQL does not query a catalog for indexes');
+assertSameValue([
+	'CREATE INDEX IF NOT EXISTS "freshrss_at_feedback_kind_updated" ON "freshrss_at_feedback" (kind, updated_at)',
+	'CREATE INDEX IF NOT EXISTS "freshrss_at_feedback_feed" ON "freshrss_at_feedback" (id_feed)',
+], array_map(static fn(string $sql): string => str_replace('`', '"', str_replace('`_', '`' . $pgPrefix, $sql)), $pgsqlIndexSql), 'PostgreSQL rewrite yields prefixed double-quoted identifiers');
+
+// Regression: MySQL resolves prefixed table/index names before querying information_schema.statistics.
+foreach (array_keys($prefixCases) as $testPrefix) {
+	$mysqlPdo = new FeedbackTestRecordingPdo('mysql', $testPrefix);
+	$withStorePdo($mysqlPdo, static function (ArticleTopicsFeedbackStore $mysqlStore): void {
+		$mysqlStore->ensureSchema();
+	});
+	$mysqlIndexParams = [];
+	foreach ($mysqlPdo->statements as $statement) {
+		if (str_contains($statement->sql, 'information_schema.statistics')) {
+			$mysqlIndexParams[] = $statement->executions[0] ?? [];
+		}
+	}
+	$resolvedTable = $testPrefix . 'at_feedback';
+	assertSameValue([
+		[':table' => $resolvedTable, ':name' => $testPrefix . 'at_feedback_kind_updated'],
+		[':table' => $resolvedTable, ':name' => $testPrefix . 'at_feedback_feed'],
+	], $mysqlIndexParams, 'MySQL information_schema parameters resolve prefix "' . $testPrefix . '"');
+	$mysqlIndexSql = array_values(array_filter($mysqlPdo->executed, static fn(string $sql): bool => str_starts_with($sql, 'CREATE INDEX')));
+	assertSameValue([
+		'CREATE INDEX `_at_feedback_kind_updated` ON `_at_feedback` (kind, updated_at)',
+		'CREATE INDEX `_at_feedback_feed` ON `_at_feedback` (id_feed)',
+	], $mysqlIndexSql, 'MySQL CREATE INDEX keeps backticks for prefix "' . $testPrefix . '"');
+}
+
+// Regression: MySQL skips index creation when information_schema already reports the index.
+$mysqlExistingPdo = new FeedbackTestRecordingPdo('mysql', 'freshrss_', true);
+$withStorePdo($mysqlExistingPdo, static function (ArticleTopicsFeedbackStore $mysqlStore): void {
+	$mysqlStore->ensureSchema();
+});
+assertSameValue([], array_values(array_filter($mysqlExistingPdo->executed, static fn(string $sql): bool => str_starts_with($sql, 'CREATE INDEX'))), 'MySQL reuses an existing index');

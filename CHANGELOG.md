@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0-rc.2
+
+Capy Reader integration release candidate.
+
+- **ArticleTopicsApi bridge**: new optional `xExtension-ArticleTopicsApi` system extension exposing an authenticated JSON API at `/api/misc.php?ext=ArticleTopicsApi` using the existing FreshRSS Google Reader API login. Supports article explanations, immediate confirm/reclassify/remove feedback, feedback notes, quick positive/negative keyword rules, learning status, and AI Advisor analysis/application. Requires `api_enabled` and enabling the system extension; user access follows the ArticleTopics allowlist.
+- **Immediate keyword rules vs. debounced corrections**: keyword hints update the active `keyword-profile.json` (or saved taxonomy) immediately, while label corrections and notes follow the existing debounce/reconciliation path. Notes are only sent to the AI provider when AI Advisor analysis is explicitly requested.
+- **Capy Reader companion app**: Topics sidebar, reader topic chip with Confirm/Improve feedback, and Settings > Topic Sorting (Rule Health + AI Advisor). Supported companion builds also add Settings > Reader > Reading toolbar position (`Bottom`/`Top`).
+- **Packaging**: `php scripts/build-release.php --with-api` builds a combined ZIP with both extensions; the default build still packages the standalone user extension.
+- **Verification**: `scripts/lint.php` and `tests/run.php` pass; the bridge was tested against a disposable FreshRSS 1.30.4 instance and a live FreshRSS 1.29.1 SQLite installation (auth, status, learning, article explanation, worker run and schema migration).
+
 ## 0.3.0-rc.1
 
 Adaptive-learning release candidate. All existing classification modes, ownership rules, and manual-label protections remain in place.

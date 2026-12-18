@@ -20,7 +20,8 @@ $outputDir = ROOT . '/dist';
 if (!is_dir($outputDir) && !mkdir($outputDir, 0775, true) && !is_dir($outputDir)) {
 	fail('Could not create dist directory.');
 }
-$output = $outputDir . '/xExtension-ArticleTopics-' . $version . '.zip';
+$withApi = in_array('--with-api', $argv, true);
+$output = $outputDir . '/xExtension-ArticleTopics-' . $version . ($withApi ? '-with-api' : '') . '.zip';
 $entries = [];
 $iterator = new RecursiveIteratorIterator(
 	new RecursiveDirectoryIterator(EXTENSION, FilesystemIterator::SKIP_DOTS),
@@ -47,6 +48,11 @@ foreach (['LICENSE' => ROOT . '/LICENSE', 'NOTICE.txt' => __DIR__ . '/NOTICE.txt
 	$entries['xExtension-ArticleTopics/' . $file] = $source;
 }
 $entries['xExtension-ArticleTopics/README.md'] = EXTENSION . '/README.md';
+if ($withApi) {
+	foreach (['extension.php', 'metadata.json', 'README.md'] as $file) {
+		$entries['xExtension-ArticleTopicsApi/' . $file] = ROOT . '/xExtension-ArticleTopicsApi/' . $file;
+	}
+}
 ksort($entries, SORT_STRING);
 
 if (in_array('--check', $argv, true)) {

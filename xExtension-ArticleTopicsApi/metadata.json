@@ -1,0 +1,9 @@
+{
+  "name": "ArticleTopicsApi",
+  "author": "Community",
+  "description": "Authenticated JSON API bridge (/api/misc.php?ext=ArticleTopicsApi) for mobile clients integrating with ArticleTopics.",
+  "version": "0.3.0-rc.2",
+  "entrypoint": "ArticleTopicsApi",
+  "type": "system",
+  "compatibility": "1.29.1"
+}

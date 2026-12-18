@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 $root = dirname(__DIR__);
-$directories = [$root . '/xExtension-ArticleTopics', $root . '/tests', $root . '/scripts'];
+$directories = [$root . '/xExtension-ArticleTopics', $root . '/xExtension-ArticleTopicsApi', $root . '/tests', $root . '/scripts'];
 $files = [];
 foreach ($directories as $directory) {
 	$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS));

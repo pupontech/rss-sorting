@@ -97,7 +97,7 @@ final class ArticleTopicsLocalModel {
 			$features = self::tokenize(self::rowInputs($row));
 			if ($features === []) { continue; }
 			$weight = self::rowWeight($row);
-			$explicit = in_array($kind, ['reclassified', 'added', 'removed'], true);
+			$explicit = in_array($kind, ['reclassified', 'added', 'removed', 'confirmed_explicit'], true);
 			foreach ($actual as $name) { $topicWeights[$name] += $weight; }
 			foreach (array_keys($features) as $feature) {
 				$documentFrequency[$feature] = ($documentFrequency[$feature] ?? 0) + 1;

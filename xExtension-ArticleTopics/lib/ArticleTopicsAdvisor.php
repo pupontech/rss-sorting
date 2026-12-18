@@ -62,6 +62,10 @@ final class ArticleTopicsAdvisor {
 				'actual' => self::topicList($row['actual'] ?? []),
 				'updated_at' => $row['updated_at'] ?? null,
 			];
+			$note = trim((string)($row['user_note'] ?? ''));
+			if ($note !== '') {
+				$correction['user_note'] = mb_substr($note, 0, 300, 'UTF-8');
+			}
 			$corrections[] = $correction;
 		}
 		if ($maxCorrections > 0) { $corrections = array_slice($corrections, -$maxCorrections); }

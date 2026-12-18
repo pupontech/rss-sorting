@@ -47,6 +47,7 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 			. 'title_snapshot VARCHAR(500) NOT NULL, '
 			. 'excerpt_snapshot TEXT NOT NULL, '
 			. 'tags_snapshot TEXT NOT NULL, '
+			. 'user_note VARCHAR(500) NOT NULL DEFAULT \'\', '
 			. 'weight ' . $feedbackWeight . ' NOT NULL, '
 			. 'created_at BIGINT NOT NULL, '
 			. 'updated_at BIGINT NOT NULL)'
@@ -54,6 +55,7 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 		if ($this->pdo->exec($feedback) === false) {
 			throw new RuntimeException('Could not create ArticleTopics feedback table.');
 		}
+		$this->ensureColumn('_at_feedback', 'user_note', 'VARCHAR(500) NOT NULL DEFAULT \'\'', $type);
 		$this->ensureIndex('_at_feedback', '_at_feedback_kind_updated', 'kind, updated_at', $type);
 		$this->ensureIndex('_at_feedback', '_at_feedback_feed', 'id_feed', $type);
 
@@ -108,6 +110,44 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 	/** Mark a decision as intentionally discarded because retention removed its labels. */
 	public function markRetentionExpired(int $entryId): void {
 		$this->run('UPDATE `_at_decisions` SET reconciled_at = -1 WHERE id_entry = :entry', [':entry' => $entryId]);
+	}
+
+	/** @return array<string,mixed>|null */
+	public function getDecision(int $entryId): ?array {
+		$stm = $this->pdo->prepare('SELECT id_entry, id_feed, method, predicted_json, matched_json, scores_json, decided_at, reconciled_at, pending_diff_hash, pending_diff_seen_at '
+			. 'FROM `_at_decisions` WHERE id_entry = :entry LIMIT 1');
+		if ($stm === false || !$stm->execute([':entry' => $entryId])) {
+			throw new RuntimeException('Could not read ArticleTopics decision.');
+		}
+		$row = $stm->fetch(PDO::FETCH_ASSOC);
+		if (!is_array($row)) {
+			return null;
+		}
+		$row['predicted'] = self::decode((string)$row['predicted_json']);
+		$row['matched'] = self::decode((string)$row['matched_json']);
+		$row['scores'] = self::decode((string)$row['scores_json']);
+		unset($row['predicted_json'], $row['matched_json'], $row['scores_json']);
+		return $row;
+	}
+
+	/** @return array<string,mixed>|null */
+	public function getFeedback(int $entryId): ?array {
+		$stm = $this->pdo->prepare('SELECT id, id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, user_note, weight, created_at, updated_at '
+			. 'FROM `_at_feedback` WHERE id_entry = :entry LIMIT 1');
+		if ($stm === false || !$stm->execute([':entry' => $entryId])) {
+			throw new RuntimeException('Could not read ArticleTopics feedback.');
+		}
+		$row = $stm->fetch(PDO::FETCH_ASSOC);
+		if (!is_array($row)) {
+			return null;
+		}
+		$row['predicted'] = self::decode((string)$row['predicted_json']);
+		$row['actual'] = self::decode((string)$row['actual_json']);
+		$row['matched'] = self::decode((string)$row['matched_json']);
+		$row['tags'] = self::decode((string)$row['tags_snapshot']);
+		$row['user_note'] = (string)($row['user_note'] ?? '');
+		unset($row['predicted_json'], $row['actual_json'], $row['matched_json'], $row['tags_snapshot']);
+		return $row;
 	}
 
 	/** @return list<array<string,mixed>> */
@@ -181,6 +221,7 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 		$tags = array_values(array_filter($tags, 'is_string'));
 		$title = mb_substr((string)($row['title_snapshot'] ?? ''), 0, 500, 'UTF-8');
 		$excerpt = (string)($row['excerpt_snapshot'] ?? '');
+		$userNote = mb_substr(trim((string)($row['user_note'] ?? '')), 0, 500, 'UTF-8');
 		$weight = (float)($row['weight'] ?? 0.0);
 		$createdAt = (int)($row['created_at'] ?? time());
 		$updatedAt = (int)($row['updated_at'] ?? $createdAt);
@@ -196,23 +237,24 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 			':title' => $title,
 			':excerpt' => $excerpt,
 			':tags' => self::encode($tags),
+			':note' => $userNote,
 			':weight' => $weight,
 			':created' => $createdAt,
 			':updated' => $updatedAt,
 		];
 		if ($this->pdo->dbType() === 'mysql') {
-			$sql = 'INSERT INTO `_at_feedback` (id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, weight, created_at, updated_at) '
-				. 'VALUES (:entry, :feed, :kind, :method, :predicted, :actual, :matched, :title, :excerpt, :tags, :weight, :created, :updated) '
+			$sql = 'INSERT INTO `_at_feedback` (id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, user_note, weight, created_at, updated_at) '
+				. 'VALUES (:entry, :feed, :kind, :method, :predicted, :actual, :matched, :title, :excerpt, :tags, :note, :weight, :created, :updated) '
 				. 'ON DUPLICATE KEY UPDATE id_feed = VALUES(id_feed), kind = VALUES(kind), method = VALUES(method), predicted_json = VALUES(predicted_json), '
 				. 'actual_json = VALUES(actual_json), matched_json = VALUES(matched_json), title_snapshot = VALUES(title_snapshot), '
-				. 'excerpt_snapshot = VALUES(excerpt_snapshot), tags_snapshot = VALUES(tags_snapshot), weight = VALUES(weight), updated_at = VALUES(updated_at)';
+				. 'excerpt_snapshot = VALUES(excerpt_snapshot), tags_snapshot = VALUES(tags_snapshot), user_note = VALUES(user_note), weight = VALUES(weight), updated_at = VALUES(updated_at)';
 		} else {
-			$sql = 'INSERT INTO `_at_feedback` (id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, weight, created_at, updated_at) '
-				. 'VALUES (:entry, :feed, :kind, :method, :predicted, :actual, :matched, :title, :excerpt, :tags, :weight, :created, :updated) '
+			$sql = 'INSERT INTO `_at_feedback` (id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, user_note, weight, created_at, updated_at) '
+				. 'VALUES (:entry, :feed, :kind, :method, :predicted, :actual, :matched, :title, :excerpt, :tags, :note, :weight, :created, :updated) '
 				. 'ON CONFLICT (id_entry) DO UPDATE SET id_feed = EXCLUDED.id_feed, kind = EXCLUDED.kind, method = EXCLUDED.method, '
 				. 'predicted_json = EXCLUDED.predicted_json, actual_json = EXCLUDED.actual_json, matched_json = EXCLUDED.matched_json, '
 				. 'title_snapshot = EXCLUDED.title_snapshot, excerpt_snapshot = EXCLUDED.excerpt_snapshot, tags_snapshot = EXCLUDED.tags_snapshot, '
-				. 'weight = EXCLUDED.weight, updated_at = EXCLUDED.updated_at';
+				. 'user_note = EXCLUDED.user_note, weight = EXCLUDED.weight, updated_at = EXCLUDED.updated_at';
 		}
 		$this->run($sql, $params);
 
@@ -223,7 +265,7 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 
 	/** @return list<array<string,mixed>> */
 	public function listFeedback(?array $kinds = null, int $limit = 500): array {
-		$sql = 'SELECT id, id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, weight, created_at, updated_at FROM `_at_feedback`';
+		$sql = 'SELECT id, id_entry, id_feed, kind, method, predicted_json, actual_json, matched_json, title_snapshot, excerpt_snapshot, tags_snapshot, user_note, weight, created_at, updated_at FROM `_at_feedback`';
 		$params = [];
 		if ($kinds !== null) {
 			$kinds = array_values(array_filter($kinds, 'is_string'));
@@ -244,6 +286,7 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 			$row['actual'] = self::decode((string)$row['actual_json']);
 			$row['matched'] = self::decode((string)$row['matched_json']);
 			$row['tags'] = self::decode((string)$row['tags_snapshot']);
+			$row['user_note'] = (string)($row['user_note'] ?? '');
 			unset($row['predicted_json'], $row['actual_json'], $row['matched_json'], $row['tags_snapshot']);
 		}
 		unset($row);
@@ -275,6 +318,14 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 		}
 		$counts['decisions'] = (int)$decisions->fetchColumn();
 		return $counts;
+	}
+
+	public function countKind(string $kind): int {
+		$stm = $this->pdo->prepare('SELECT COUNT(*) FROM `_at_feedback` WHERE kind = :kind');
+		if ($stm === false || !$stm->execute([':kind' => $kind])) {
+			return 0;
+		}
+		return (int)$stm->fetchColumn();
 	}
 
 	/** Remove decisions older than the retention window, then trim the oldest rows beyond maxRows. */
@@ -396,6 +447,33 @@ final class ArticleTopicsFeedbackStore extends FreshRSS_TagDAO {
 				throw new RuntimeException('Could not cap ArticleTopics implicit feedback.');
 			}
 		}
+	}
+
+	private function ensureColumn(string $table, string $column, string $definition, string $type): void {
+		if ($type === 'sqlite') {
+			$stm = $this->pdo->query('PRAGMA table_info(`' . $table . '`)');
+			if ($stm !== false) {
+				foreach ($stm->fetchAll(PDO::FETCH_ASSOC) as $info) {
+					if (($info['name'] ?? '') === $column) {
+						return;
+					}
+				}
+			}
+			$this->pdo->exec('ALTER TABLE `' . $table . '` ADD COLUMN `' . $column . '` ' . $definition);
+			return;
+		}
+		if ($type === 'pgsql') {
+			$this->pdo->exec('ALTER TABLE `' . $table . '` ADD COLUMN IF NOT EXISTS `' . $column . '` ' . $definition);
+			return;
+		}
+		$prefix = method_exists($this->pdo, 'prefix') ? $this->pdo->prefix() : '';
+		$tableName = str_starts_with($table, '_') ? $prefix . substr($table, 1) : $table;
+		$stm = $this->pdo->prepare('SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = :table AND column_name = :col LIMIT 1');
+		if ($stm !== false && $stm->execute([':table' => $tableName, ':col' => $column]) && $stm->fetchColumn() !== false) {
+			return;
+		}
+		$mysqlDef = str_starts_with($definition, 'TEXT') ? 'TEXT NULL' : $definition;
+		$this->pdo->exec('ALTER TABLE `' . $table . '` ADD COLUMN `' . $column . '` ' . $mysqlDef);
 	}
 
 	private function ensureIndex(string $table, string $index, string $columns, string $type): void {

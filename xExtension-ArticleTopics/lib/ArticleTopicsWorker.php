@@ -77,6 +77,29 @@ final class ArticleTopicsAtomicTagDAO extends FreshRSS_TagDAO {
 		$stm = $this->pdo->prepare($sql);
 		return $stm !== false && $stm->execute([':entry' => $entryId, ':tag' => $tagId]);
 	}
+	public function recordManualOverride(int $entryId): bool {
+		$sql = $this->pdo->dbType() === 'mysql'
+			? 'INSERT IGNORE INTO `_at_override` (id_entry) VALUES (:entry)'
+			: 'INSERT INTO `_at_override` (id_entry) VALUES (:entry) ON CONFLICT (id_entry) DO NOTHING';
+		$stm = $this->pdo->prepare($sql);
+		return $stm !== false && $stm->execute([':entry' => $entryId]);
+	}
+	public function insertManualPair(int $tagId, string $entryId): bool {
+		$stm = $this->pdo->prepare('INSERT INTO `_entrytag` (id_tag, id_entry) VALUES (:tag, :entry)');
+		return $stm !== false && $stm->execute([':tag' => $tagId, ':entry' => $entryId]);
+	}
+	/** @return list<array{id:int,name:string}> */
+	public function listEntryTags(int $entryId): array {
+		$stm = $this->pdo->prepare('SELECT t.id, t.name FROM `_tag` t INNER JOIN `_entrytag` e ON e.id_tag = t.id WHERE e.id_entry = :entry');
+		if ($stm === false || !$stm->execute([':entry' => $entryId])) {
+			return [];
+		}
+		$rows = [];
+		foreach ($stm->fetchAll(PDO::FETCH_ASSOC) as $row) {
+			$rows[] = ['id' => (int)$row['id'], 'name' => (string)$row['name']];
+		}
+		return $rows;
+	}
 }
 
 final class ArticleTopicsWorker {

@@ -35,6 +35,8 @@ Download the latest release ZIP from [Releases](https://github.com/pupontech/rss
 
 Make sure the FreshRSS PHP user (`www-data` or `abc` in LinuxServer Docker) can read the extension files and write to `data/users/<your-user>/extensions/ArticleTopics/` and your user SQLite/DB.
 
+If you want the optional Capy Reader bridge, download the combined `-with-api` release ZIP and extract **both** `xExtension-ArticleTopics` and `xExtension-ArticleTopicsApi` into the extensions directory. See [Capy Reader integration](docs/capy-reader-integration.md).
+
 *(Optional — shared installs)* If multiple people share one FreshRSS server and you only want specific accounts to use Article Topics, add an allowlist to FreshRSS's system `data/config.php`:
 
 ```php
@@ -76,7 +78,18 @@ Article Topics runs outside FreshRSS's web requests so a slow AI provider never 
 - `classify.php` runs every 5 minutes (2 minutes past the mark) to label newly arrived articles. When nothing is new, it exits cleanly without rewriting state.
 - `backfill.php --next` runs every 5 minutes to process any backfill jobs you queue in the UI.
 
-### 4. Label older articles (optional)
+### 4. Optional: connect Capy Reader
+
+The combined `-with-api` release adds `xExtension-ArticleTopicsApi`, a small system extension that exposes an authenticated bridge for Capy Reader builds with Article Topics support:
+
+- Browse `Topic: ` labels under **Topics** in the sidebar.
+- See why an article was sorted and **Confirm** or **Improve** the topic from the reader, with an optional note or quick positive/negative keyword rule.
+- Review learning status, Rule Health and AI Advisor suggestions under **Settings → Topic Sorting**.
+- Choose **Settings → Reader → Reading toolbar position** (`Bottom` or `Top`) in supported Capy Reader builds.
+
+Enable FreshRSS API access and the `ArticleTopicsApi` system extension, then connect Capy with the FreshRSS account type and API password over HTTPS. Keyword hints apply immediately to the active keyword profile; label corrections and confirmations reconcile after the debounce window; notes are only sent to your AI provider when you run **Analyze corrections with AI**. See [Capy Reader integration](docs/capy-reader-integration.md) and [xExtension-ArticleTopicsApi/README.md](xExtension-ArticleTopicsApi/README.md) for setup, permissions and the API summary.
+
+### 5. Label older articles (optional)
 
 Enabling Article Topics only classifies **new** articles going forward so it doesn't unexpectedly burn API credits on your entire archive. Whenever you want to label older articles:
 
@@ -108,7 +121,7 @@ php extensions/xExtension-ArticleTopics/cli/backfill.php --user=alice --scope=un
 Article Topics can gradually improve both **Hybrid** local resolution and **AI** fallback accuracy from your normal reading habits—without fine-tuning a model or running any extra services.
 
 ### 1. Teach it by editing labels normally
-Whenever an article gets the wrong label (or misses one), just fix it in FreshRSS or your mobile reader (FeedMe, etc.):
+Whenever an article gets the wrong label (or misses one), just fix it in FreshRSS, Capy Reader, or another mobile reader (FeedMe, etc.):
 - **Reclassify**: Remove the wrong `Topic: A` label and add the right `Topic: B` label (strongest signal, weight `3.0`).
 - **Remove a false positive**: Remove `Topic: A` without adding another topic (weight `2.0`).
 - **Add a missed topic**: Add `Topic: B` to an uncategorized or under-tagged article (weight `2.0`).
@@ -143,13 +156,13 @@ Click **Reset learned data** inside **Learning & rule health** at any time to cl
 - **What gets sent to the AI**: Only when an article actually escalates to the provider in Hybrid/AI Only mode, Article Topics sends your topic names/descriptions and the article's title, plain-text content (capped by your content limit), and feed tags. It never fetches article URLs or follows redirects.
 - **Label prefix**: Defaults to `Topic: ` (with a space). FreshRSS and the Google Reader API share a namespace between feed categories and user labels, so collisions with existing category names are blocked automatically.
 - **Retention**: FreshRSS's `keep_labels` setting keeps labeled articles from being purged. To avoid infinite database growth, Article Topics automatically expires its own labels after FreshRSS's `archiving.keep_period` (or 3 months if unset). You can adjust or disable this under **Advanced settings → Retention**. Manual labels are never touched.
-- **Uninstalling**: Disable the extension and remove `xExtension-ArticleTopics/`. Your existing labels and articles stay intact.
+- **Uninstalling**: Disable the extension and remove `xExtension-ArticleTopics/` (and `xExtension-ArticleTopicsApi/` if the Capy Reader bridge is installed). Your existing labels and articles stay intact.
 
 ## Development & verification
 
 - Run unit tests and PHP linting: `php scripts/lint.php && php tests/run.php`
 - Run static analysis: `phpstan analyse -c phpstan.neon` and `phpstan analyse -c phpstan-contract.neon`
-- Build a release ZIP: `php scripts/build-release.php`
+- Build a release ZIP: `php scripts/build-release.php` (add `--with-api` for the combined Capy Reader ZIP)
 - Full FreshRSS integration + Playwright test: see [tests/integration/README.md](tests/integration/README.md)
 
 More technical details: [Architecture (ADR-001)](docs/adr-001.md), [Security Review](docs/security-review.md), [FeedMe Checklist](docs/feedme-manual-test.md), and [Changelog](CHANGELOG.md).
